@@ -2,22 +2,34 @@
 
 from fastapi import FastAPI, HTTPException, status
 
-from cloudhealth_pipe.models.fhir import FhirBundle, IngestResponse, NormalizedPatient
-from cloudhealth_pipe.services.normalizer import PatientStore, normalize_patient
+from cloudhealth_pipe.models.fhir import (
+    FhirBundle,
+    IngestResponse,
+    NormalizedPatient,
+    PatientClinicalSummary,
+    PipelineStats,
+)
+from cloudhealth_pipe.services.normalizer import ClinicalStore, ingest_bundle
 
 app = FastAPI(
     title="CloudHealth Pipe",
     description="Event-driven synthetic FHIR R4 ingestion and analytics API (zero PHI).",
-    version="0.1.0",
+    version="0.2.0",
 )
 
-store = PatientStore()
+store = ClinicalStore()
 
 
 @app.get("/health", tags=["system"])
 def health_check() -> dict[str, str]:
     """Liveness probe for container orchestrators and CI smoke tests."""
     return {"status": "ok"}
+
+
+@app.get("/v1/stats", response_model=PipelineStats, tags=["system"])
+def get_pipeline_stats() -> PipelineStats:
+    """Return aggregate counts across all ingested clinical resources."""
+    return store.get_stats()
 
 
 @app.post(
@@ -27,25 +39,8 @@ def health_check() -> dict[str, str]:
     tags=["ingestion"],
 )
 def ingest_fhir_bundle(bundle: FhirBundle) -> IngestResponse:
-    """Validate, normalize, and idempotently store FHIR R4 Patient entries."""
-    created_count = 0
-    updated_count = 0
-    patient_ids: list[str] = []
-
-    for entry in bundle.entry:
-        normalized = normalize_patient(entry.resource)
-        if store.upsert(normalized):
-            created_count += 1
-        else:
-            updated_count += 1
-        patient_ids.append(normalized.patient_id)
-
-    return IngestResponse(
-        processed_count=len(patient_ids),
-        created_count=created_count,
-        updated_count=updated_count,
-        patient_ids=patient_ids,
-    )
+    """Validate, normalize, and idempotently store supported FHIR R4 resources."""
+    return ingest_bundle(bundle, store)
 
 
 @app.get(
@@ -54,11 +49,27 @@ def ingest_fhir_bundle(bundle: FhirBundle) -> IngestResponse:
     tags=["patients"],
 )
 def get_patient(patient_id: str) -> NormalizedPatient:
-    """Fetch a normalized patient summary by canonical patient ID."""
-    record = store.get(patient_id)
+    """Fetch normalized patient demographics by canonical patient ID."""
+    record = store.get_patient(patient_id)
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Patient '{patient_id}' not found.",
         )
     return record
+
+
+@app.get(
+    "/v1/patients/{patient_id}/summary",
+    response_model=PatientClinicalSummary,
+    tags=["patients"],
+)
+def get_patient_summary(patient_id: str) -> PatientClinicalSummary:
+    """Fetch longitudinal clinical summary (demographics, encounters, conditions, observations)."""
+    summary = store.get_patient_summary(patient_id)
+    if summary is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Patient '{patient_id}' not found.",
+        )
+    return summary
