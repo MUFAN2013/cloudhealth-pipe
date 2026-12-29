@@ -44,14 +44,26 @@ uvicorn cloudhealth_pipe.main:app --reload
 
 Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
 
-### 2. Run Quality Checks & Tests
+### 2. Batch-Ingest Synthea FHIR R4 Bundles
+With the API server running, ingest a directory of Synthea FHIR R4 JSON bundles (automatically skipping `hospitalInformation*` and `practitionerInformation*` metadata files):
 ```bash
-ruff check .
-mypy src tests
-pytest -v
+uv run cloudhealth-ingest --input-dir synthea_output/fhir --url http://127.0.0.1:8000
+```
+Or benchmark parsing/normalization directly in-process without starting the HTTP server:
+```bash
+uv run cloudhealth-ingest --input-dir synthea_output/fhir --local
 ```
 
-### 3. Run with Docker Compose
+Then inspect aggregate counts at `GET http://localhost:8000/v1/stats` or a patient's full longitudinal record (demographics, encounters, conditions, and observations) at `GET http://localhost:8000/v1/patients/{patient_id}/summary`.
+
+### 3. Run Quality Checks & Tests
+```bash
+uv run ruff check .
+uv run mypy src tests
+uv run pytest -v
+```
+
+### 4. Run with Docker Compose
 ```bash
 docker compose up --build
 ```
