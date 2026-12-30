@@ -11,6 +11,26 @@ services:
       REDIS_URL: redis://redis:6379/0
       CACHE_TTL_STATS_SECONDS: "60"
       CACHE_TTL_SUMMARY_SECONDS: "120"
+      AUTH_ENABLED: "false"
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_REQUESTS_PER_MINUTE: "300"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["cloudhealth-worker"]
+    environment:
+      APP_ENV: local
+      LOG_LEVEL: INFO
+      STORAGE_BACKEND: postgres
+      DATABASE_URL: postgresql+asyncpg://cloudhealth:cloudhealth@postgres:5432/cloudhealth
+      REDIS_URL: redis://redis:6379/0
+      WORKER_MAX_RETRIES: "3"
+      WORKER_MAX_CONCURRENCY: "4"
     depends_on:
       postgres:
         condition: service_healthy

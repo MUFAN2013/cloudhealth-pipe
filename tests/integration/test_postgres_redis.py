@@ -15,10 +15,16 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from cloudhealth_pipe.db.base import create_engine_and_sessionmaker
-from cloudhealth_pipe.db.models import AuditEventRecord, IngestionRunRecord
+from cloudhealth_pipe.db.models import AuditEventRecord, DeadLetterRecord, IngestionRunRecord
 from cloudhealth_pipe.db.repository import PostgresClinicalRepository
 from cloudhealth_pipe.main import create_app
 from cloudhealth_pipe.services.cache import CacheService, NullCacheService, RedisCacheService
+from cloudhealth_pipe.services.queue import (
+    IngestionQueue,
+    InMemoryIngestionQueue,
+    RedisStreamIngestionQueue,
+)
+from cloudhealth_pipe.workers.ingest_worker import IngestWorker
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL")
@@ -30,30 +36,40 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest_asyncio.fixture
-async def pg_env() -> AsyncIterator[tuple[AsyncClient, PostgresClinicalRepository]]:
+async def pg_env() -> AsyncIterator[tuple[AsyncClient, PostgresClinicalRepository, IngestionQueue]]:
     assert TEST_DATABASE_URL is not None
     engine, session_factory = create_engine_and_sessionmaker(TEST_DATABASE_URL)
     repo = PostgresClinicalRepository(session_factory)
     cache: CacheService = (
         RedisCacheService(TEST_REDIS_URL) if TEST_REDIS_URL else NullCacheService()
     )
+    queue: IngestionQueue = (
+        RedisStreamIngestionQueue(
+            TEST_REDIS_URL,
+            stream_key="cloudhealth:test:stream:ingest",
+            consumer_group="cloudhealth-test-workers",
+        )
+        if TEST_REDIS_URL
+        else InMemoryIngestionQueue()
+    )
 
     await repo.clear()
-    await cache.invalidate_after_ingest(["pg-pat-1", "pg-pat-2"])
-    app = create_app(repository=repo, cache=cache)
+    await cache.invalidate_after_ingest(["pg-pat-1", "pg-pat-2"], site_id="site-wi")
+    app = create_app(repository=repo, cache=cache, queue=queue)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        yield client, repo
+        yield client, repo, queue
 
     await repo.clear()
+    await queue.close()
     await cache.close()
     await engine.dispose()
 
 
 async def test_postgres_idempotent_upsert_audit_provenance_and_redis_cache(
-    pg_env: tuple[AsyncClient, PostgresClinicalRepository],
+    pg_env: tuple[AsyncClient, PostgresClinicalRepository, IngestionQueue],
 ) -> None:
-    client, repo = pg_env
+    client, repo, _queue = pg_env
 
     ready = await client.get("/health/ready")
     assert ready.status_code == 200
@@ -167,3 +183,64 @@ async def test_postgres_idempotent_upsert_audit_provenance_and_redis_cache(
         )
     assert run_count >= 2
     assert audit_count >= 3
+
+
+async def test_postgres_redis_streams_worker_and_dlq_replay(
+    pg_env: tuple[AsyncClient, PostgresClinicalRepository, IngestionQueue],
+) -> None:
+    client, repo, queue = pg_env
+    worker = IngestWorker(repository=repo, queue=queue, backoff_base_seconds=0.0)
+
+    # Enqueue 1 valid bundle + 1 poison pill onto Redis Streams
+    valid_bundle = {
+        "resourceType": "Bundle",
+        "id": "pg-stream-bundle-1",
+        "type": "transaction",
+        "entry": [
+            {
+                "resource": {
+                    "resourceType": "Patient",
+                    "id": "pg-pat-2",
+                    "name": [{"use": "official", "family": "Nguyen", "given": ["Linh"]}],
+                    "gender": "female",
+                    "address": [{"city": "Madison", "state": "WI"}],
+                }
+            }
+        ],
+    }
+    ok_enq = await client.post(
+        "/v1/ingest/fhir/async",
+        json=valid_bundle,
+        headers={"X-Site-Id": "site-wi"},
+    )
+    assert ok_enq.status_code == 202
+    ok_job_id = ok_enq.json()["job_id"]
+
+    bad_enq = await client.post(
+        "/v1/ingest/fhir/async",
+        json={"resourceType": "InvalidResource"},
+        headers={"X-Site-Id": "site-wi"},
+    )
+    assert bad_enq.status_code == 202
+    bad_job_id = bad_enq.json()["job_id"]
+
+    processed = await worker.run_once(batch_size=10, block_ms=250)
+    assert processed == 2
+
+    ok_job = await client.get(f"/v1/ingest/jobs/{ok_job_id}")
+    assert ok_job.json()["status"] == "completed"
+
+    bad_job = await client.get(f"/v1/ingest/jobs/{bad_job_id}")
+    assert bad_job.json()["status"] == "dlq"
+    dlq_id = bad_job.json()["dlq_id"]
+    assert dlq_id is not None
+
+    async with repo._session_factory() as session:
+        dlq_count = int(
+            (await session.execute(select(func.count()).select_from(DeadLetterRecord))).scalar_one()
+        )
+    assert dlq_count == 1
+
+    replay = await client.post(f"/v1/admin/dlq/{dlq_id}/replay", json=valid_bundle)
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "replayed"

@@ -30,9 +30,11 @@ class PatientRecord(Base):
     __table_args__ = (
         Index("ix_patients_last_first", "last_name", "first_name"),
         Index("ix_patients_state_last", "state", "last_name"),
+        Index("ix_patients_site_state_last", "site_id", "state", "last_name"),
     )
 
     patient_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    site_id: Mapped[str] = mapped_column(String(128), default="default-site", index=True)
     mrn: Mapped[str | None] = mapped_column(String(128), index=True)
     first_name: Mapped[str | None] = mapped_column(String(128))
     last_name: Mapped[str | None] = mapped_column(String(128))
@@ -177,6 +179,7 @@ class IngestionRunRecord(Base):
 
     run_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
     bundle_id: Mapped[str | None] = mapped_column(String(128))
+    site_id: Mapped[str] = mapped_column(String(128), default="default-site", index=True)
     source_partner_id: Mapped[str] = mapped_column(String(128), default="synthea", index=True)
     payload_sha256: Mapped[str] = mapped_column(String(64), index=True)
     schema_version: Mapped[str] = mapped_column(String(32), default="fhir-r4-v1")
@@ -211,3 +214,46 @@ class AuditEventRecord(Base):
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
+
+
+class IngestionJobRecord(Base):
+    """Status tracker for asynchronously queued FHIR ingestion jobs."""
+
+    __tablename__ = "ingestion_jobs"
+
+    job_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    site_id: Mapped[str] = mapped_column(String(128), default="default-site", index=True)
+    source_partner_id: Mapped[str] = mapped_column(String(128), default="synthea")
+    payload_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    run_id: Mapped[str | None] = mapped_column(String(64))
+    dlq_id: Mapped[str | None] = mapped_column(String(64))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class DeadLetterRecord(Base):
+    """Durable Dead-Letter Queue (DLQ) entry for poison-pill or exhausted-retry payloads."""
+
+    __tablename__ = "dead_letter_messages"
+
+    dlq_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    site_id: Mapped[str] = mapped_column(String(128), default="default-site", index=True)
+    source_partner_id: Mapped[str] = mapped_column(String(128), default="synthea")
+    payload_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    raw_payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    error_message: Mapped[str] = mapped_column(Text)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    replayed_run_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    replayed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

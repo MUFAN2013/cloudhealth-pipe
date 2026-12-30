@@ -5,16 +5,18 @@ from collections.abc import Generator
 import pytest
 from fastapi.testclient import TestClient
 
+from cloudhealth_pipe.config import Settings
 from cloudhealth_pipe.db.repository import InMemoryClinicalRepository
 from cloudhealth_pipe.main import create_app
 from cloudhealth_pipe.models.fhir import PatientClinicalSummary, PipelineStats
+from cloudhealth_pipe.services.queue import InMemoryIngestionQueue
 
 
 class FakeCacheService:
     """In-memory CacheService double for deterministic cache HIT/MISS/invalidation tests."""
 
     def __init__(self) -> None:
-        self._stats: PipelineStats | None = None
+        self._stats: dict[str, PipelineStats] = {}
         self._summaries: dict[str, PatientClinicalSummary] = {}
 
     @property
@@ -24,11 +26,11 @@ class FakeCacheService:
     async def ping(self) -> bool:
         return True
 
-    async def get_stats(self) -> PipelineStats | None:
-        return self._stats
+    async def get_stats(self, scope: str = "all") -> PipelineStats | None:
+        return self._stats.get(scope)
 
-    async def set_stats(self, stats: PipelineStats) -> None:
-        self._stats = stats
+    async def set_stats(self, stats: PipelineStats, scope: str = "all") -> None:
+        self._stats[scope] = stats
 
     async def get_patient_summary(self, patient_id: str) -> PatientClinicalSummary | None:
         return self._summaries.get(patient_id)
@@ -38,8 +40,12 @@ class FakeCacheService:
     ) -> None:
         self._summaries[patient_id] = summary
 
-    async def invalidate_after_ingest(self, patient_ids: list[str]) -> None:
-        self._stats = None
+    async def invalidate_after_ingest(
+        self, patient_ids: list[str], *, site_id: str | None = None
+    ) -> None:
+        self._stats.pop("all", None)
+        if site_id:
+            self._stats.pop(site_id, None)
         for pid in patient_ids:
             self._summaries.pop(pid, None)
 
@@ -49,10 +55,17 @@ class FakeCacheService:
 
 @pytest.fixture
 def client() -> Generator[TestClient, None, None]:
-    """Build an isolated TestClient with fresh in-memory repository and cache."""
+    """Build an isolated TestClient with fresh in-memory repository, queue, and cache."""
     repo = InMemoryClinicalRepository()
     cache = FakeCacheService()
-    app = create_app(repository=repo, cache=cache)
+    queue = InMemoryIngestionQueue()
+    settings = Settings(
+        storage_backend="memory",
+        redis_url=None,
+        auth_enabled=False,
+        rate_limit_enabled=False,
+    )
+    app = create_app(settings=settings, repository=repo, cache=cache, queue=queue)
     with TestClient(app) as test_client:
         yield test_client
 
@@ -70,6 +83,9 @@ def test_health_and_readiness_checks(client: TestClient) -> None:
         "database_ok": True,
         "cache_enabled": True,
         "cache_ok": True,
+        "queue_backend": "memory",
+        "queue_ok": True,
+        "auth_enabled": False,
     }
 
 
