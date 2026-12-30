@@ -10,6 +10,36 @@ jobs:
   quality-and-tests:
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: cloudhealth
+          POSTGRES_PASSWORD: cloudhealth
+          POSTGRES_DB: cloudhealth
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cloudhealth -d cloudhealth"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://cloudhealth:cloudhealth@localhost:5432/cloudhealth
+      TEST_DATABASE_URL: postgresql+asyncpg://cloudhealth:cloudhealth@localhost:5432/cloudhealth
+      TEST_REDIS_URL: redis://localhost:6379/0
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,5 +60,11 @@ jobs:
       - name: Type-check with Mypy
         run: mypy src tests
 
-      - name: Run unit and integration tests
+      - name: Verify Alembic upgrade and downgrade rollback
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Run unit and integration tests (in-memory + Postgres/Redis)
         run: pytest -v

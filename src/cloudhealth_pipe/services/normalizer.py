@@ -1,6 +1,7 @@
 """FHIR R4 clinical resource normalization and idempotent in-memory store."""
 
 from collections import Counter
+from dataclasses import dataclass, field
 
 from pydantic import ValidationError
 
@@ -256,65 +257,101 @@ class ClinicalStore:
         self._observations.clear()
 
 
-def ingest_bundle(bundle: FhirBundle, store: ClinicalStore) -> IngestResponse:
-    """Validate, normalize, and idempotently store supported FHIR R4 resources from a Bundle."""
-    created_count = 0
-    updated_count = 0
-    resource_counts: Counter[str] = Counter()
-    skipped_types: Counter[str] = Counter()
-    patient_ids: list[str] = []
-    errors: list[str] = []
+@dataclass
+class ParsedBundle:
+    """Validated and normalized FHIR R4 resources partitioned by resourceType."""
+
+    patients: list[NormalizedPatient] = field(default_factory=list)
+    encounters: list[NormalizedEncounter] = field(default_factory=list)
+    conditions: list[NormalizedCondition] = field(default_factory=list)
+    observations: list[NormalizedObservation] = field(default_factory=list)
+    skipped_types: Counter[str] = field(default_factory=Counter)
+    errors: list[str] = field(default_factory=list)
+
+
+def parse_bundle_resources(bundle: FhirBundle) -> ParsedBundle:
+    """Validate and normalize supported FHIR R4 entries while isolating per-entry errors."""
+    parsed = ParsedBundle()
 
     for idx, entry in enumerate(bundle.entry):
         raw = entry.resource
         if not raw:
-            skipped_types["EmptyEntry"] += 1
+            parsed.skipped_types["EmptyEntry"] += 1
             continue
 
         resource_type = raw.get("resourceType")
         if not isinstance(resource_type, str):
-            errors.append(f"entry[{idx}]: missing or non-string resourceType")
+            parsed.errors.append(f"entry[{idx}]: missing or non-string resourceType")
             continue
 
         try:
             if resource_type == "Patient":
-                normalized_p = normalize_patient(FhirPatient.model_validate(raw))
-                is_new = store.upsert_patient(normalized_p)
-                patient_ids.append(normalized_p.patient_id)
+                parsed.patients.append(normalize_patient(FhirPatient.model_validate(raw)))
             elif resource_type == "Encounter":
-                normalized_e = normalize_encounter(FhirEncounter.model_validate(raw))
-                is_new = store.upsert_encounter(normalized_e)
+                parsed.encounters.append(normalize_encounter(FhirEncounter.model_validate(raw)))
             elif resource_type == "Condition":
-                normalized_c = normalize_condition(FhirCondition.model_validate(raw))
-                is_new = store.upsert_condition(normalized_c)
+                parsed.conditions.append(normalize_condition(FhirCondition.model_validate(raw)))
             elif resource_type == "Observation":
-                normalized_o = normalize_observation(FhirObservation.model_validate(raw))
-                is_new = store.upsert_observation(normalized_o)
+                parsed.observations.append(
+                    normalize_observation(FhirObservation.model_validate(raw))
+                )
             else:
-                skipped_types[resource_type] += 1
-                continue
+                parsed.skipped_types[resource_type] += 1
         except ValidationError as exc:
             first_err = exc.errors()[0]["msg"] if exc.errors() else str(exc)
-            errors.append(f"entry[{idx}] ({resource_type}): {first_err}")
-            continue
+            parsed.errors.append(f"entry[{idx}] ({resource_type}): {first_err}")
 
-        resource_counts[resource_type] += 1
-        if is_new:
+    return parsed
+
+
+def ingest_bundle(bundle: FhirBundle, store: ClinicalStore) -> IngestResponse:
+    """Validate, normalize, and idempotently store supported FHIR R4 resources from a Bundle."""
+    parsed = parse_bundle_resources(bundle)
+    created_count = 0
+    updated_count = 0
+    resource_counts: Counter[str] = Counter()
+    patient_ids: list[str] = []
+
+    for patient in parsed.patients:
+        if store.upsert_patient(patient):
             created_count += 1
         else:
             updated_count += 1
+        resource_counts["Patient"] += 1
+        patient_ids.append(patient.patient_id)
+
+    for encounter in parsed.encounters:
+        if store.upsert_encounter(encounter):
+            created_count += 1
+        else:
+            updated_count += 1
+        resource_counts["Encounter"] += 1
+
+    for condition in parsed.conditions:
+        if store.upsert_condition(condition):
+            created_count += 1
+        else:
+            updated_count += 1
+        resource_counts["Condition"] += 1
+
+    for observation in parsed.observations:
+        if store.upsert_observation(observation):
+            created_count += 1
+        else:
+            updated_count += 1
+        resource_counts["Observation"] += 1
 
     processed_count = sum(resource_counts.values())
-    skipped_count = sum(skipped_types.values())
+    skipped_count = sum(parsed.skipped_types.values())
 
     return IngestResponse(
         processed_count=processed_count,
         created_count=created_count,
         updated_count=updated_count,
         skipped_count=skipped_count,
-        error_count=len(errors),
+        error_count=len(parsed.errors),
         resource_counts=dict(resource_counts),
-        skipped_resource_types=dict(skipped_types),
+        skipped_resource_types=dict(parsed.skipped_types),
         patient_ids=patient_ids,
-        errors=errors,
+        errors=parsed.errors,
     )
