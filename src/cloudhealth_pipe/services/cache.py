@@ -1,4 +1,4 @@
-"""Redis read-through caching with graceful fail-open fallback."""
+"""Redis read-through caching with tenant-scoped stats keys and graceful fail-open fallback."""
 
 import logging
 from typing import Protocol
@@ -10,7 +10,7 @@ from cloudhealth_pipe.models.fhir import PatientClinicalSummary, PipelineStats
 
 logger = logging.getLogger(__name__)
 
-STATS_CACHE_KEY = "cloudhealth:v1:stats"
+STATS_CACHE_PREFIX = "cloudhealth:v1:stats:"
 SUMMARY_CACHE_PREFIX = "cloudhealth:v1:patient_summary:"
 
 
@@ -26,11 +26,11 @@ class CacheService(Protocol):
         """Return True if cache store is reachable."""
         ...
 
-    async def get_stats(self) -> PipelineStats | None:
-        """Retrieve cached aggregate pipeline stats if present."""
+    async def get_stats(self, scope: str = "all") -> PipelineStats | None:
+        """Retrieve cached aggregate pipeline stats for the given tenant scope."""
         ...
 
-    async def set_stats(self, stats: PipelineStats) -> None:
+    async def set_stats(self, stats: PipelineStats, scope: str = "all") -> None:
         """Store aggregate pipeline stats with configured TTL."""
         ...
 
@@ -44,7 +44,9 @@ class CacheService(Protocol):
         """Store longitudinal patient summary with configured TTL."""
         ...
 
-    async def invalidate_after_ingest(self, patient_ids: list[str]) -> None:
+    async def invalidate_after_ingest(
+        self, patient_ids: list[str], *, site_id: str | None = None
+    ) -> None:
         """Evict aggregate stats and affected patient summaries after ingestion."""
         ...
 
@@ -63,10 +65,10 @@ class NullCacheService:
     async def ping(self) -> bool:
         return False
 
-    async def get_stats(self) -> PipelineStats | None:
+    async def get_stats(self, scope: str = "all") -> PipelineStats | None:
         return None
 
-    async def set_stats(self, stats: PipelineStats) -> None:
+    async def set_stats(self, stats: PipelineStats, scope: str = "all") -> None:
         return None
 
     async def get_patient_summary(self, patient_id: str) -> PatientClinicalSummary | None:
@@ -77,7 +79,9 @@ class NullCacheService:
     ) -> None:
         return None
 
-    async def invalidate_after_ingest(self, patient_ids: list[str]) -> None:
+    async def invalidate_after_ingest(
+        self, patient_ids: list[str], *, site_id: str | None = None
+    ) -> None:
         return None
 
     async def close(self) -> None:
@@ -109,9 +113,9 @@ class RedisCacheService:
             logger.warning("Redis ping failed: %s", exc)
             return False
 
-    async def get_stats(self) -> PipelineStats | None:
+    async def get_stats(self, scope: str = "all") -> PipelineStats | None:
         try:
-            raw = await self._client.get(STATS_CACHE_KEY)
+            raw = await self._client.get(f"{STATS_CACHE_PREFIX}{scope}")
             if raw is None:
                 return None
             return PipelineStats.model_validate_json(raw)
@@ -119,10 +123,10 @@ class RedisCacheService:
             logger.warning("Redis get_stats failed (failing open): %s", exc)
             return None
 
-    async def set_stats(self, stats: PipelineStats) -> None:
+    async def set_stats(self, stats: PipelineStats, scope: str = "all") -> None:
         try:
             await self._client.set(
-                STATS_CACHE_KEY,
+                f"{STATS_CACHE_PREFIX}{scope}",
                 stats.model_dump_json(),
                 ex=self._stats_ttl,
             )
@@ -151,8 +155,15 @@ class RedisCacheService:
         except RedisError as exc:
             logger.warning("Redis set_patient_summary failed (failing open): %s", exc)
 
-    async def invalidate_after_ingest(self, patient_ids: list[str]) -> None:
-        keys = [STATS_CACHE_KEY, *(f"{SUMMARY_CACHE_PREFIX}{pid}" for pid in set(patient_ids))]
+    async def invalidate_after_ingest(
+        self, patient_ids: list[str], *, site_id: str | None = None
+    ) -> None:
+        keys = [
+            f"{STATS_CACHE_PREFIX}all",
+            *(f"{SUMMARY_CACHE_PREFIX}{pid}" for pid in set(patient_ids)),
+        ]
+        if site_id:
+            keys.append(f"{STATS_CACHE_PREFIX}{site_id}")
         try:
             await self._client.delete(*keys)
         except RedisError as exc:

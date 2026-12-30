@@ -193,6 +193,7 @@ class NormalizedPatient(BaseModel):
     """Canonical internal representation of a Patient."""
 
     patient_id: str
+    site_id: str = "default-site"
     mrn: str | None = None
     first_name: str | None = None
     last_name: str | None = None
@@ -289,6 +290,7 @@ class IngestionRunSummary(BaseModel):
 
     run_id: str
     bundle_id: str | None = None
+    site_id: str = "default-site"
     source_partner_id: str
     payload_sha256: str
     schema_version: str
@@ -300,6 +302,59 @@ class IngestionRunSummary(BaseModel):
     error_count: int
     started_at: datetime
     completed_at: datetime
+
+
+class EnqueueResponse(BaseModel):
+    """Response returned when a FHIR payload is accepted onto the async ingestion queue."""
+
+    status: Literal["queued"] = "queued"
+    job_id: str
+    stream_id: str
+    site_id: str
+    source_partner_id: str
+    payload_sha256: str
+
+
+class IngestionJobSummary(BaseModel):
+    """Status snapshot for an asynchronous FHIR ingestion job."""
+
+    job_id: str
+    site_id: str
+    source_partner_id: str
+    payload_sha256: str
+    status: str
+    attempt_count: int
+    run_id: str | None = None
+    dlq_id: str | None = None
+    last_error: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DeadLetterItem(BaseModel):
+    """Inspectable Dead-Letter Queue (DLQ) entry for poison-pill payloads."""
+
+    dlq_id: str
+    job_id: str
+    site_id: str
+    source_partner_id: str
+    payload_sha256: str
+    raw_payload: dict[str, Any]
+    error_message: str
+    attempt_count: int
+    status: str
+    replayed_run_id: str | None = None
+    created_at: datetime
+    replayed_at: datetime | None = None
+
+
+class DeadLetterListResponse(BaseModel):
+    """Paginated Dead-Letter Queue listing."""
+
+    items: list[DeadLetterItem]
+    total: int
+    limit: int
+    offset: int
 
 
 class IngestResponse(BaseModel):
@@ -317,3 +372,13 @@ class IngestResponse(BaseModel):
     skipped_resource_types: dict[str, int] = Field(default_factory=dict)
     patient_ids: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+
+
+class DeadLetterReplayResponse(BaseModel):
+    """Result returned after replaying a Dead-Letter Queue message."""
+
+    dlq_id: str
+    status: Literal["replayed", "failed"]
+    run_id: str | None = None
+    error_message: str | None = None
+    ingest_result: IngestResponse | None = None
