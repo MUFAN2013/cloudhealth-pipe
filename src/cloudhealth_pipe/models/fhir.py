@@ -274,10 +274,40 @@ class PipelineStats(BaseModel):
     total_resources: int
 
 
+class PatientListResponse(BaseModel):
+    """Paginated patient search response."""
+
+    items: list[NormalizedPatient]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class IngestionRunSummary(BaseModel):
+    """Immutable provenance summary for a recorded FHIR bundle ingestion run."""
+
+    run_id: str
+    bundle_id: str | None = None
+    source_partner_id: str
+    payload_sha256: str
+    schema_version: str
+    status: str
+    processed_count: int
+    created_count: int
+    updated_count: int
+    skipped_count: int
+    error_count: int
+    started_at: datetime
+    completed_at: datetime
+
+
 class IngestResponse(BaseModel):
     """Summary returned after ingesting a FHIR R4 Bundle."""
 
     status: Literal["accepted"] = "accepted"
+    run_id: str | None = None
+    payload_sha256: str | None = None
     processed_count: int
     created_count: int
     updated_count: int

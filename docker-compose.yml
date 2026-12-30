@@ -3,22 +3,49 @@ services:
     build: .
     ports:
       - "8000:8000"
-    env_file:
-      - .env.example
+    environment:
+      APP_ENV: local
+      LOG_LEVEL: INFO
+      STORAGE_BACKEND: postgres
+      DATABASE_URL: postgresql+asyncpg://cloudhealth:cloudhealth@postgres:5432/cloudhealth
+      REDIS_URL: redis://redis:6379/0
+      CACHE_TTL_STATS_SECONDS: "60"
+      CACHE_TTL_SUMMARY_SECONDS: "120"
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: cloudhealth
       POSTGRES_PASSWORD: cloudhealth
       POSTGRES_DB: cloudhealth
     ports:
       - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U cloudhealth"]
+      test: ["CMD-SHELL", "pg_isready -U cloudhealth -d cloudhealth"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
+  redisdata:
